@@ -1,15 +1,12 @@
 package net.coreprotect.thread;
 
-import java.util.concurrent.TimeUnit;
-
 import org.bukkit.Bukkit;
-import org.bukkit.Location;
 import org.bukkit.entity.Entity;
 import org.bukkit.scheduler.BukkitTask;
 
-import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import net.coreprotect.CoreProtect;
 import net.coreprotect.config.ConfigHandler;
+import net.coreprotect.paper.PaperAdapter;
 
 public class Scheduler {
 
@@ -17,79 +14,87 @@ public class Scheduler {
         throw new IllegalStateException("Scheduler class");
     }
 
-    public static void scheduleSyncDelayedTask(CoreProtect plugin, Runnable task, Object regionData, int delay) {
+    public static boolean executeEntityTask(CoreProtect plugin, Entity entity, Runnable task, Runnable retiredTask) {
+        if (plugin == null || !plugin.isEnabled() || entity == null || task == null) {
+            if (retiredTask != null) {
+                retiredTask.run();
+            }
+            return false;
+        }
         if (ConfigHandler.isFolia) {
-            if (regionData instanceof Location) {
-                Location location = (Location) regionData;
-                if (delay == 0) {
-                    Bukkit.getServer().getRegionScheduler().run(plugin, location, value -> task.run());
-                }
-                else {
-                    Bukkit.getServer().getRegionScheduler().runDelayed(plugin, location, value -> task.run(), delay);
+            try {
+                if (PaperAdapter.ADAPTER != null && PaperAdapter.ADAPTER.executeEntityTask(plugin, entity, task, retiredTask)) {
+                    return true;
                 }
             }
-            else if (regionData instanceof Entity) {
-                Entity entity = (Entity) regionData;
-                if (delay == 0) {
-                    entity.getScheduler().run(plugin, value -> task.run(), task);
+            catch (RuntimeException | Error failure) {
+                if (retiredTask != null) {
+                    retiredTask.run();
                 }
-                else {
-                    entity.getScheduler().runDelayed(plugin, value -> task.run(), task, delay);
-                }
+                return false;
             }
-            else {
-                if (delay == 0) {
-                    Bukkit.getServer().getGlobalRegionScheduler().run(plugin, value -> task.run());
-                }
-                else {
-                    Bukkit.getServer().getGlobalRegionScheduler().runDelayed(plugin, value -> task.run(), delay);
-                }
+            if (retiredTask != null) {
+                retiredTask.run();
+            }
+            return false;
+        }
+        if (Bukkit.getServer() == null || Bukkit.isPrimaryThread()) {
+            task.run();
+            return true;
+        }
+        try {
+            plugin.getServer().getScheduler().runTask(plugin, task);
+            return true;
+        }
+        catch (RuntimeException | Error failure) {
+            if (retiredTask != null) {
+                retiredTask.run();
+            }
+            return false;
+        }
+    }
+
+    public static void scheduleSyncDelayedTask(CoreProtect plugin, Runnable task, Object regionData, int delay) {
+        scheduleSyncDelayedTask(plugin, task, null, regionData, delay);
+    }
+
+    public static void scheduleSyncDelayedTask(CoreProtect plugin, Runnable task, Runnable retiredTask, Object regionData, int delay) {
+        if (ConfigHandler.isFolia) {
+            if (PaperAdapter.ADAPTER != null) {
+                PaperAdapter.ADAPTER.scheduleSyncDelayedTask(plugin, task, retiredTask, regionData, delay);
             }
         }
         else {
-            if (delay == 0) {
-                Bukkit.getServer().getScheduler().runTask(plugin, task);
+            if (delay <= 0) {
+                plugin.getServer().getScheduler().runTask(plugin, task);
             }
             else {
-                Bukkit.getServer().getScheduler().scheduleSyncDelayedTask(plugin, task, delay);
+                plugin.getServer().getScheduler().runTaskLater(plugin, task, delay);
             }
         }
     }
 
     public static Object scheduleSyncRepeatingTask(CoreProtect plugin, Runnable task, Object regionData, int delay, int period) {
         if (ConfigHandler.isFolia) {
-            if (regionData instanceof Location) {
-                Location location = (Location) regionData;
-                return Bukkit.getServer().getRegionScheduler().runAtFixedRate(plugin, location, value -> task.run(), delay, period);
-            }
-            else if (regionData instanceof Entity) {
-                Entity entity = (Entity) regionData;
-                return entity.getScheduler().runAtFixedRate(plugin, value -> task.run(), task, delay, period);
-            }
-            else {
-                return Bukkit.getServer().getGlobalRegionScheduler().runAtFixedRate(plugin, value -> task.run(), delay, period);
-            }
+            return PaperAdapter.ADAPTER != null ? PaperAdapter.ADAPTER.scheduleSyncRepeatingTask(plugin, task, regionData, delay, period) : null;
         }
         else {
-            return Bukkit.getServer().getScheduler().scheduleSyncRepeatingTask(plugin, task, delay, period);
+            return plugin.getServer().getScheduler().runTaskTimer(plugin, task, Math.max(0L, delay), Math.max(1L, period));
         }
     }
 
     public static void scheduleAsyncDelayedTask(CoreProtect plugin, Runnable task, int delay) {
         if (ConfigHandler.isFolia) {
-            if (delay == 0) {
-                Bukkit.getServer().getAsyncScheduler().runNow(plugin, value -> task.run());
-            }
-            else {
-                Bukkit.getServer().getAsyncScheduler().runDelayed(plugin, value -> task.run(), (delay * 50L), TimeUnit.MILLISECONDS);
+            if (PaperAdapter.ADAPTER != null) {
+                PaperAdapter.ADAPTER.scheduleAsyncDelayedTask(plugin, task, delay);
             }
         }
         else {
-            if (delay == 0) {
-                Bukkit.getServer().getScheduler().runTaskAsynchronously(plugin, task);
+            if (delay <= 0) {
+                plugin.getServer().getScheduler().runTaskAsynchronously(plugin, task);
             }
             else {
-                Bukkit.getServer().getScheduler().runTaskLaterAsynchronously(plugin, task, delay);
+                plugin.getServer().getScheduler().runTaskLaterAsynchronously(plugin, task, delay);
             }
         }
     }
@@ -115,15 +120,18 @@ public class Scheduler {
     }
 
     public static void cancelTask(Object task) {
-        if (ConfigHandler.isFolia) {
-            if (task instanceof ScheduledTask) {
-                ScheduledTask scheduledTask = (ScheduledTask) task;
-                scheduledTask.cancel();
-            }
+        if (task == null) {
+            return;
         }
-        else if (task instanceof BukkitTask) {
+        if (ConfigHandler.isFolia && PaperAdapter.ADAPTER != null && PaperAdapter.ADAPTER.cancelScheduledTask(task)) {
+            return;
+        }
+        if (task instanceof BukkitTask) {
             BukkitTask bukkitTask = (BukkitTask) task;
             bukkitTask.cancel();
+        }
+        else if (task instanceof Integer) {
+            Bukkit.getScheduler().cancelTask((Integer) task);
         }
     }
 }

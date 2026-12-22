@@ -3,23 +3,41 @@ package net.coreprotect.bukkit;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
+import org.bukkit.Art;
+import org.bukkit.Chunk;
+import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.Sign;
+import org.bukkit.block.Skull;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.entity.Arrow;
+import org.bukkit.entity.AbstractArrow;
+import org.bukkit.entity.Boat;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.ItemFrame;
 import org.bukkit.entity.EntityType;
+import org.bukkit.entity.Firework;
+import org.bukkit.entity.LightningStrike;
 import org.bukkit.entity.LivingEntity;
+import org.bukkit.entity.Painting;
+import org.bukkit.entity.Player;
+import org.bukkit.entity.Villager;
+import org.bukkit.event.Event;
+import org.bukkit.event.block.BlockExplodeEvent;
 import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.MerchantRecipe;
 import org.bukkit.inventory.meta.ItemMeta;
+import org.bukkit.util.Vector;
 
 /**
  * Interface for Bukkit API compatibility across different Minecraft versions.
@@ -47,6 +65,14 @@ public interface BukkitInterface {
      */
     boolean isAttached(Block block, Block scanBlock, BlockData blockData, int scanMin);
 
+    boolean isReplaceable(Block block);
+
+    Vector getClickedPosition(PlayerInteractEvent event);
+
+    default boolean canIncrementBlockCount(BlockData blockData) {
+        return false;
+    }
+
     /**
      * Gets the minimum height of a world.
      * 
@@ -55,6 +81,8 @@ public interface BukkitInterface {
      * @return The minimum height
      */
     int getMinHeight(World world);
+
+    boolean isUltraWarm(World world);
 
     /**
      * Gets the legacy block ID for a material.
@@ -73,6 +101,47 @@ public interface BukkitInterface {
      * @return The material inside the bucket, or AIR if not applicable
      */
     Material getBucketContents(Material material);
+
+    /**
+     * Checks whether the runtime supports and contains a block type key.
+     *
+     * @param key
+     *            The namespaced block key
+     * @return true if the block type exists, false otherwise
+     */
+    boolean hasBlockType(String key);
+
+    /**
+     * Creates default block data for a block type key.
+     *
+     * @param key
+     *            The namespaced block key
+     * @return The block data, or null if unsupported/unavailable
+     */
+    BlockData createBlockData(String key);
+
+    /**
+     * Creates block data from a serialized block data string.
+     *
+     * @param blockData
+     *            The serialized block data
+     * @return The block data, or null if unsupported/unavailable
+     */
+    BlockData createBlockDataFromString(String blockData);
+
+    default String getSkullProfileOwner(Skull skull) {
+        return null;
+    }
+
+    default void setSkullProfileOwner(Skull skull, String name) {
+    }
+
+    default String getSkullSkin(Skull skull) {
+        return null;
+    }
+
+    default void setSkullSkin(Skull skull, String skin) {
+    }
 
     // --------------------------------------------------------------------------
     // Material type checking methods
@@ -132,6 +201,19 @@ public interface BukkitInterface {
      */
     boolean isChiseledBookshelf(Material material);
 
+
+    /**
+     * Checks if a material is a shelf of any wood kind.
+     * 
+     * @param material
+     *            The material to check
+     * @return true if the material is a shelf, false otherwise
+     */
+    boolean isShelf(Material material);
+
+    List<Location> getShelfInteractionLocations(Block block, BlockFace blockFace);
+
+
     /**
      * Checks if a material is a bookshelf book.
      * 
@@ -141,6 +223,17 @@ public interface BukkitInterface {
      */
     boolean isBookshelfBook(Material material);
 
+
+    /**
+     * Checks if a material is a bundle.
+     * 
+     * @param material
+     *            The material to check
+     * @return true if the material is a bundle, false otherwise
+     */
+    boolean isBundle(Material material);
+
+
     /**
      * Gets the seeds material for a plant material.
      * 
@@ -149,6 +242,8 @@ public interface BukkitInterface {
      * @return The seeds material
      */
     Material getPlantSeeds(Material material);
+
+    boolean isSingleBlockPitcherCrop(BlockData blockData);
 
     // --------------------------------------------------------------------------
     // Item and inventory methods
@@ -193,6 +288,8 @@ public interface BukkitInterface {
      */
     boolean setItemMeta(Material rowType, ItemStack itemstack, List<Map<String, Object>> map);
 
+    String getItemName(ItemMeta itemMeta);
+
     /**
      * Gets a book from a chiseled bookshelf.
      * 
@@ -215,9 +312,32 @@ public interface BukkitInterface {
      */
     ItemStack getArrowMeta(Arrow arrow, ItemStack itemStack);
 
+    ItemStack getArrowItem(AbstractArrow arrow);
+
+    LivingEntity getFireworkRider(Firework firework);
+
+    default Player getLightningCausingPlayer(LightningStrike lightning) {
+        return null;
+    }
+
     // --------------------------------------------------------------------------
     // Entity methods
     // --------------------------------------------------------------------------
+
+    /**
+     * Checks whether a loaded chunk's entity data is ready to query.
+     *
+     * @param chunk
+     *            The loaded chunk
+     * @return true when entity data is ready
+     */
+    boolean isChunkEntitiesLoaded(Chunk chunk);
+
+    String getBoatVariant(Boat boat);
+
+    void setBoatVariant(Boat boat, String variant);
+
+    EntityType resolveStoredBoatType(boolean chest, String variant);
 
     /**
      * Gets metadata from a living entity.
@@ -229,6 +349,12 @@ public interface BukkitInterface {
      * @return true if metadata was extracted, false otherwise
      */
     boolean getEntityMeta(LivingEntity entity, List<Object> info);
+
+    boolean hasBodyItemSlot();
+
+    ItemStack getBodyItem(EntityEquipment equipment);
+
+    void setBodyItem(EntityEquipment equipment, ItemStack item);
 
     /**
      * Sets metadata on an entity.
@@ -242,6 +368,12 @@ public interface BukkitInterface {
      * @return true if metadata was set, false otherwise
      */
     boolean setEntityMeta(Entity entity, Object value, int count);
+
+    void addMerchantRecipeMeta(MerchantRecipe recipe, List<Object> recipeData);
+
+    void setMerchantRecipeMeta(MerchantRecipe recipe, List<?> recipeData);
+
+    void refreshVillagerBrain(Villager villager);
 
     /**
      * Gets the wolf variant and adds it to the info list.
@@ -299,11 +431,28 @@ public interface BukkitInterface {
      *            The material
      * @return The frame class
      */
-    Class<?> getFrameClass(Material material);
+    Class<? extends ItemFrame> getFrameClass(Material material);
+
+    /**
+     * Spawns an entity, running a function on it before it is added to the world.
+     * 
+     * @param world
+     *            The world
+     * @param location
+     *            The spawn location
+     * @param entityClass
+     *            The entity class
+     * @param function
+     *            The function to run before the entity is added
+     * @return The spawned entity
+     */
+    <T extends Entity> T spawn(World world, Location location, Class<T> entityClass, Consumer<? super T> function);
 
     // --------------------------------------------------------------------------
     // Sign methods
     // --------------------------------------------------------------------------
+
+    void sendSignUpdate(Player player, Location location, Sign sign);
 
     /**
      * Checks if a sign is glowing.
@@ -402,6 +551,38 @@ public interface BukkitInterface {
      */
     boolean isSignFront(SignChangeEvent event);
 
+    Boolean getSignInteractionSide(Sign sign, Player player);
+
+
+
+    /**
+     * Checks whether an explosion event should be logged or not. (i.e. wind charge explosions)
+     * 
+     * @param event
+     *            The explosion event (Block or Entity ExplodeEvent)
+     * @return true if the explosion should affect blocks
+     */
+    boolean shouldLogExplosion(Event event);
+
+
+    /**
+     * Gets the material of the block that exploded
+     * 
+     * @param event
+     *            The block explosion event
+     * @return the material of the block that caused the explosion
+     */
+    Material getExplodedBlock(BlockExplodeEvent event);
+
+    /**
+     * Gets the pre-explosion block state of the block that exploded
+     *
+     * @param event
+     *            The block explosion event
+     * @return the state of the block that caused the explosion
+     */
+    BlockState getExplodedBlockState(BlockExplodeEvent event);
+
     // --------------------------------------------------------------------------
     // Registry methods
     // --------------------------------------------------------------------------
@@ -426,6 +607,10 @@ public interface BukkitInterface {
      */
     Object getRegistryValue(String key, Object tClass);
 
+    String getPaintingArtKey(Painting painting);
+
+    Art getPaintingArt(String name);
+
     /**
      * Parses a legacy material name.
      * 
@@ -440,5 +625,7 @@ public interface BukkitInterface {
     boolean isCopperChest(Material material);
 
     Set<Material> copperChestMaterials();
+
+    Set<Material> shelfMaterials();
 
 }

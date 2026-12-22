@@ -9,23 +9,34 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import net.coreprotect.CoreProtect;
 import net.coreprotect.command.CommandHandler;
+import net.coreprotect.command.PurgeCommand;
 import net.coreprotect.command.TabHandler;
+import net.coreprotect.command.ui.UiBootstrap;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.consumer.Consumer;
+import net.coreprotect.database.DuckDBRecovery;
 import net.coreprotect.language.Language;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.listener.ListenerHandler;
+import net.coreprotect.listener.player.inspector.BaseInspector;
 import net.coreprotect.thread.CacheHandler;
 import net.coreprotect.thread.NetworkHandler;
 import net.coreprotect.thread.Scheduler;
+import net.coreprotect.thread.TickTimeMonitor;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.ChatUtils;
+import net.coreprotect.utility.Extensions;
+import net.coreprotect.utility.EntitySpawnTracking;
+import net.coreprotect.utility.ErrorReporter;
+import net.coreprotect.utility.VersionUtils;
 
 /**
  * Service responsible for plugin initialization tasks
  */
 public class PluginInitializationService {
+
+    private static volatile Metrics metrics;
 
     private PluginInitializationService() {
         throw new IllegalStateException("Utility class");
@@ -39,21 +50,48 @@ public class PluginInitializationService {
      * @return true if initialization was successful, false otherwise
      */
     public static boolean initializePlugin(CoreProtect plugin) {
-        // Load language phrases
-        Language.loadPhrases();
-
-        // Perform version checks
-        boolean start = VersionCheckService.performVersionChecks();
-        if (!start) {
-            return false;
+        CoreProtectRuntime runtime = plugin != null ? plugin.getRuntime() : null;
+        if (runtime == null) {
+            runtime = CoreProtectRuntime.forPlugin(plugin);
         }
 
+        boolean start;
         try {
-            // Initialize core components
-            Consumer.initialize();
-            new ListenerHandler(plugin);
+            CoreProtectRuntime.bindActive(runtime);
+            ErrorReporter.enable();
 
-            // Register commands
+            // Load language phrases
+            Language.loadPhrases();
+
+            // Capture primary-thread server port and cached license before startup checks
+            NetworkHandler.setServerPort(plugin.getServer().getPort());
+            NetworkHandler.loadCachedLicense();
+
+            // Perform version checks
+            start = VersionCheckService.performVersionChecks();
+            if (!start) {
+                runtime.markEnableFailed();
+                ErrorReporter.abortOnStartupFailure();
+                CoreProtectRuntime.unbindActive(runtime);
+                return false;
+            }
+
+            if (!runtime.beginEnable()) {
+                runtime.markEnableFailed();
+                ErrorReporter.abortOnStartupFailure();
+                CoreProtectRuntime.unbindActive(runtime);
+                return false;
+            }
+
+            EntitySpawnTracking.clearSession();
+
+            // Initialize core components
+            PurgeCommand.resetShutdownCancellation();
+            Consumer.initialize();
+            DuckDBRecovery.install(runtime);
+
+            // Register commands and UI openers
+            UiBootstrap.registerAll();
             registerCommands(plugin);
 
             // Ensure data directory exists
@@ -61,24 +99,49 @@ public class PluginInitializationService {
 
             // Initialize configuration
             start = ConfigHandler.performInitialization(true);
+            if (start) {
+                new ListenerHandler(plugin);
+
+                // Start background services
+                startBackgroundServices(plugin);
+
+                runtime.markEnabled();
+
+                // Display startup messages
+                displayStartupMessages(plugin);
+
+                // Start metrics
+                enableMetrics(plugin);
+            }
+            else {
+                cleanupFailedStartup(runtime);
+            }
         }
         catch (Exception e) {
-            e.printStackTrace();
+            ErrorReporter.report(e);
+            cleanupFailedStartup(runtime);
             return false;
         }
-
-        if (start) {
-            // Display startup messages
-            displayStartupMessages(plugin);
-
-            // Start background services
-            startBackgroundServices(plugin);
-
-            // Start metrics
-            enableMetrics(plugin);
+        catch (Error e) {
+            cleanupFailedStartup(runtime);
+            throw e;
         }
 
         return start;
+    }
+
+    private static void cleanupFailedStartup(CoreProtectRuntime runtime) {
+        EntitySpawnTracking.clearSession();
+        DuckDBRecovery.shutdown(runtime);
+        runtime.markEnableFailed();
+        Extensions.stopBackgroundService();
+        TickTimeMonitor.shutdown();
+        CacheHandler.stopThread(2000L);
+        NetworkHandler.stopThreads(2000L);
+        UpdateCheckService.reset();
+        BaseInspector.shutdown();
+        ErrorReporter.abortOnStartupFailure();
+        CoreProtectRuntime.unbindActive(runtime);
     }
 
     /**
@@ -88,21 +151,22 @@ public class PluginInitializationService {
      *            The CoreProtect plugin instance
      */
     private static void registerCommands(JavaPlugin plugin) {
+        TabHandler tabHandler = new TabHandler();
         plugin.getCommand("coreprotect").setExecutor(CommandHandler.getInstance());
-        plugin.getCommand("coreprotect").setTabCompleter(new TabHandler());
+        plugin.getCommand("coreprotect").setTabCompleter(tabHandler);
         plugin.getCommand("core").setExecutor(CommandHandler.getInstance());
-        plugin.getCommand("core").setTabCompleter(new TabHandler());
+        plugin.getCommand("core").setTabCompleter(tabHandler);
         plugin.getCommand("co").setExecutor(CommandHandler.getInstance());
-        plugin.getCommand("co").setTabCompleter(new TabHandler());
+        plugin.getCommand("co").setTabCompleter(tabHandler);
     }
 
     /**
      * Creates the plugin data directory if it doesn't exist
      */
     private static void createDataDirectory() {
-        boolean exists = (new File(ConfigHandler.path)).exists();
-        if (!exists) {
-            new File(ConfigHandler.path).mkdir();
+        File dataDirectory = new File(ConfigHandler.path);
+        if (!dataDirectory.exists()) {
+            dataDirectory.mkdirs();
         }
     }
 
@@ -116,11 +180,14 @@ public class PluginInitializationService {
         PluginDescriptionFile pluginDescription = plugin.getDescription();
         ChatUtils.sendConsoleComponentStartup(Bukkit.getServer().getConsoleSender(), Phrase.build(Phrase.ENABLE_SUCCESS, ConfigHandler.EDITION_NAME));
 
-        if (Config.getGlobal().MYSQL) {
+        if (ConfigHandler.databaseType.isMySQL()) {
             Chat.console(Phrase.build(Phrase.USING_MYSQL));
         }
-        else {
+        else if (ConfigHandler.databaseType.isSQLite()) {
             Chat.console(Phrase.build(Phrase.USING_SQLITE));
+        }
+        else {
+            Chat.console(Phrase.build(Phrase.USING_DATABASE, ConfigHandler.databaseType.getDisplayName()));
         }
 
         Chat.console("--------------------");
@@ -136,23 +203,29 @@ public class PluginInitializationService {
      *            The CoreProtect plugin instance
      */
     private static void startBackgroundServices(CoreProtect plugin) {
-        // Start network handler
+        // Configure update check service and start network handler
+        UpdateCheckService.configure(Config.getGlobal().CHECK_UPDATES, VersionUtils.getPluginVersion());
         Scheduler.scheduleSyncDelayedTask(plugin, () -> {
             try {
-                Thread networkHandler = new Thread(new NetworkHandler(true, true));
-                networkHandler.start();
+                NetworkHandler.startThread(new NetworkHandler(true, true));
             }
             catch (Exception e) {
-                e.printStackTrace();
+                ErrorReporter.report(e);
             }
         }, 0);
 
-        // Start cache cleanup thread
-        Thread cacheCleanUpThread = new Thread(new CacheHandler());
-        cacheCleanUpThread.start();
+        // Start tick time monitor (only used where native tick timings are unavailable)
+        TickTimeMonitor.initialize(plugin);
 
-        // Start consumer
+        // Start cache cleanup thread
+        CacheHandler.startThread();
+
+        // Start inspector lookup threads
+        BaseInspector.startLookups();
+
+        EntitySpawnTracking.initializeLoadedEntities();
         Consumer.startConsumer();
+        Extensions.startBackgroundService();
     }
 
     /**
@@ -163,10 +236,28 @@ public class PluginInitializationService {
      */
     private static void enableMetrics(JavaPlugin plugin) {
         try {
-            new Metrics(plugin, 2876);
+            metrics = new Metrics(plugin, 2876);
+        }
+        catch (Exception | LinkageError e) {
+            // Failed to connect to bStats server or something else went wrong
+        }
+    }
+
+    /**
+     * Stops the bStats scheduler so its thread does not outlive a disable
+     */
+    public static void disableMetrics() {
+        Metrics current = metrics;
+        metrics = null;
+        if (current == null) {
+            return;
+        }
+
+        try {
+            current.shutdown();
         }
         catch (Exception e) {
-            // Failed to connect to bStats server or something else went wrong
+            ErrorReporter.report(e);
         }
     }
 }

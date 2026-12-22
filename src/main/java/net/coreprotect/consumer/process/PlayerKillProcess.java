@@ -1,18 +1,27 @@
 package net.coreprotect.consumer.process;
 
-import java.sql.PreparedStatement;
+import net.coreprotect.database.ConsumerWriteBatch;
 
-import org.bukkit.block.BlockState;
+import org.bukkit.Location;
 
 import net.coreprotect.database.logger.PlayerKillLogger;
 
 class PlayerKillProcess {
 
-    static void process(PreparedStatement preparedStmt, int batchCount, int id, Object object, String user) {
+    static void process(ConsumerWriteBatch preparedStmt, int batchCount, int id, Object object, String user) {
         if (object instanceof Object[]) {
-            BlockState block = (BlockState) ((Object[]) object)[0];
-            String player = (String) ((Object[]) object)[1];
-            PlayerKillLogger.log(preparedStmt, batchCount, user, block, player);
+            Object[] values = (Object[]) object;
+            if (values.length <= 1 || !(values[1] instanceof String)) {
+                return;
+            }
+
+            Location location = EntityKillProcess.getLocation(values[0]);
+            if (location == null) {
+                return;
+            }
+            String player = (String) values[1];
+            PlayerKillLogger.log(preparedStmt, batchCount, user, location, player);
         }
     }
+
 }

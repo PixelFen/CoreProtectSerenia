@@ -1,70 +1,38 @@
 package net.coreprotect.listener.player;
 
 import org.bukkit.Material;
-import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
-import org.bukkit.block.data.BlockData;
-import org.bukkit.block.data.Waterlogged;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerBucketEmptyEvent;
 
+import net.coreprotect.bukkit.BukkitAdapter;
 import net.coreprotect.config.Config;
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.consumer.Queue;
-import net.coreprotect.thread.CacheHandler;
-import net.coreprotect.utility.WorldUtils;
 
-public final class PlayerBucketEmptyListener extends Queue implements Listener {
+public final class PlayerBucketEmptyListener implements Listener {
 
-    @EventHandler(priority = EventPriority.HIGHEST)
-    protected void onPlayerBucketEmpty(org.bukkit.event.player.PlayerBucketEmptyEvent event) {
-        String player = event.getPlayer().getName();
-        World world = event.getPlayer().getWorld();
-        int inspect = 0;
-
-        if (ConfigHandler.inspecting.get(player) != null) {
-            if (ConfigHandler.inspecting.get(player)) {
-                inspect = 1;
-                event.setCancelled(true);
-            }
+    @EventHandler(priority = EventPriority.LOWEST)
+    protected void inspectBucketEmpty(PlayerBucketEmptyEvent event) {
+        if (Boolean.TRUE.equals(ConfigHandler.inspecting.get(event.getPlayer().getName()))
+                && PlayerInteractListener.hasInspectPermission(event.getPlayer())) {
+            event.setCancelled(true);
         }
+    }
 
-        if (!event.isCancelled() && Config.getConfig(world).BUCKETS && inspect == 0) {
-            Block block = event.getBlockClicked();
-            BlockData blockData = block.getBlockData();
-            Material type = Material.WATER;
-            if (event.getBucket().equals(Material.LAVA_BUCKET)) {
-                type = Material.LAVA;
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    protected void onPlayerBucketEmpty(PlayerBucketEmptyEvent event) {
+        Block block = event.getBlock();
+        if (!event.isCancelled() && Config.getConfig(block.getWorld()).BUCKETS) {
+            Material type = event.getBucket() == Material.LAVA_BUCKET ? Material.LAVA : BukkitAdapter.ADAPTER.getBucketContents(event.getBucket());
+            if (type == null || type == Material.AIR) {
+                type = Material.WATER;
             }
-
-            boolean getRelative = true;
-            if (blockData instanceof Waterlogged) {
-                if (type.equals(Material.WATER)) {
-                    boolean isWaterlogged = ((Waterlogged) blockData).isWaterlogged();
-                    if (!isWaterlogged) {
-                        getRelative = false;
-                    }
-                }
-            }
-            if (getRelative) {
-                block = block.getRelative(event.getBlockFace());
-                blockData = block.getBlockData();
-            }
-
             BlockState blockState = block.getState();
-            int worldId = WorldUtils.getWorldId(block.getWorld().getName());
-            int unixTimestamp = (int) (System.currentTimeMillis() / 1000L);
-
-            if (type.equals(Material.WATER)) {
-                if (blockData instanceof Waterlogged) {
-                    blockState = null;
-                }
-            }
-
-            CacheHandler.lookupCache.put("" + block.getX() + "." + block.getY() + "." + block.getZ() + "." + worldId + "", new Object[] { unixTimestamp, player, type });
-            queueBlockPlace(player, block.getState(), block.getType(), blockState, type, 1, 1, null);
+            Queue.queueBlockPlaceValidate(event.getPlayer().getName(), blockState, block, blockState, type, 1, 1, null, 0, true);
         }
     }
 }

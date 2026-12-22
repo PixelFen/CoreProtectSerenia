@@ -5,30 +5,61 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.Server;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Player;
+import org.bukkit.inventory.ItemStack;
 
 import net.coreprotect.api.BlockAPI;
+import net.coreprotect.api.EntityAPI;
+import net.coreprotect.api.InventoryAPI;
+import net.coreprotect.api.ItemAPI;
+import net.coreprotect.api.LookupOptions;
+import net.coreprotect.api.MessageAPI;
 import net.coreprotect.api.QueueLookup;
 import net.coreprotect.api.SessionLookup;
+import net.coreprotect.api.SignAPI;
+import net.coreprotect.api.UsernameAPI;
+import net.coreprotect.api.result.BlockResult;
+import net.coreprotect.api.result.ContainerResult;
+import net.coreprotect.api.result.EntityResult;
+import net.coreprotect.api.result.InventoryResult;
+import net.coreprotect.api.result.ItemResult;
+import net.coreprotect.api.result.MessageResult;
+import net.coreprotect.api.result.SignResult;
+import net.coreprotect.api.result.SessionResult;
+import net.coreprotect.api.result.UsernameResult;
 import net.coreprotect.config.Config;
+import net.coreprotect.config.ConfigHandler;
+import net.coreprotect.consumer.Consumer;
 import net.coreprotect.consumer.Queue;
 import net.coreprotect.database.Database;
 import net.coreprotect.database.Lookup;
 import net.coreprotect.database.rollback.Rollback;
 import net.coreprotect.language.Phrase;
 import net.coreprotect.listener.player.InventoryChangeListener;
+import net.coreprotect.model.action.LookupActions;
+import net.coreprotect.model.item.ItemTransactionActions;
+import net.coreprotect.paper.PaperAdapter;
+import net.coreprotect.services.CoreProtectRuntime;
+import net.coreprotect.thread.Scheduler;
+import net.coreprotect.utility.BlockUtils;
 import net.coreprotect.utility.Chat;
 import net.coreprotect.utility.MaterialUtils;
+import net.coreprotect.utility.ErrorReporter;
+import net.coreprotect.utility.Util;
 
 /**
  * The main API class for CoreProtect.
@@ -41,7 +72,17 @@ public class CoreProtectAPI extends Queue {
     /**
      * Current version of the API
      */
-    private static final int API_VERSION = 11;
+    private static final int API_VERSION = 13;
+    private static final AtomicLong API_ROLLBACK_SEQUENCE = new AtomicLong();
+    private final CoreProtect plugin;
+
+    public CoreProtectAPI() {
+        this(null);
+    }
+
+    public CoreProtectAPI(CoreProtect plugin) {
+        this.plugin = plugin;
+    }
 
     public static class ParseResult extends net.coreprotect.api.result.ParseResult {
 
@@ -68,17 +109,20 @@ public class CoreProtectAPI extends Queue {
 
         if (list != null) {
             for (Object value : list) {
-                if (value instanceof Material || value instanceof EntityType) {
-                    result.put(value, false);
+                if (value instanceof Integer) {
+                    value = MaterialUtils.getType((Integer) value);
                 }
-                else if (value instanceof Integer) {
-                    Material material = MaterialUtils.getType((Integer) value);
-                    result.put(material, false);
+                if (value instanceof Material || value instanceof EntityType || value instanceof String) {
+                    result.put(value, false);
                 }
             }
         }
 
         return result;
+    }
+
+    private static boolean isSupportedLegacyAction(Integer action, int lookup) {
+        return action != null && (action == LookupActions.BLOCK_BREAK || action == LookupActions.BLOCK_PLACE || action == LookupActions.INTERACTION || (lookup == 1 && action == LookupActions.CONTAINER) || action == LookupActions.ENTITY_KILL || action == LookupActions.ENTITY_SPAWN);
     }
 
     /**
@@ -107,6 +151,50 @@ public class CoreProtectAPI extends Queue {
     }
 
     /**
+     * Performs a typed block lookup at the specified block.
+     *
+     * @param block
+     *            The block to look up
+     * @param options
+     *            Lookup options. World, location, and radius are ignored because the block supplies the exact location.
+     * @return List of results or null if API is disabled
+     */
+    public List<BlockResult> blockLookup(Block block, LookupOptions options) {
+        if (isEnabled()) {
+            return BlockAPI.performLookup(block, options);
+        }
+        return null;
+    }
+
+    /**
+     * Performs a typed lookup of block breaks, placements, and interactions using shared lookup options. Entity events are excluded.
+     *
+     * @param options
+     *            Lookup options
+     * @return List of results or null if API is disabled
+     */
+    public List<BlockResult> blockLookup(LookupOptions options) {
+        if (isEnabled()) {
+            return BlockAPI.performLookup(options);
+        }
+        return null;
+    }
+
+    /**
+     * Performs a typed lookup of entity spawn and kill events.
+     *
+     * @param options
+     *            Lookup options
+     * @return List of results in an EntityResult format
+     */
+    public List<EntityResult> entityLookup(LookupOptions options) {
+        if (isEnabled()) {
+            return EntityAPI.performLookup(options);
+        }
+        return null;
+    }
+
+    /**
      * Performs a lookup on the queue data for the specified block.
      * 
      * @param block
@@ -115,6 +203,64 @@ public class CoreProtectAPI extends Queue {
      */
     public List<String[]> queueLookup(Block block) {
         return QueueLookup.performLookup(block);
+    }
+
+    /**
+     * Performs a container lookup at the specified location.
+     * 
+     * @param location
+     *            The location to look up
+     * @param time
+     *            Time constraint in seconds
+     * @return List of results or null if API is disabled
+     */
+    public List<ContainerResult> containerLookup(Location location, int time) {
+        if (isEnabled()) {
+            return BlockAPI.performContainerLookup(location, time);
+        }
+        return null;
+    }
+
+    /**
+     * Performs a container lookup with shared lookup options.
+     *
+     * @param options
+     *            Lookup options
+     * @return List of results or null if API is disabled
+     */
+    public List<ContainerResult> containerLookup(LookupOptions options) {
+        if (isEnabled()) {
+            return BlockAPI.performContainerLookup(options);
+        }
+        return null;
+    }
+
+    /**
+     * Performs a typed lookup on world item transactions.
+     *
+     * @param options
+     *            Lookup options
+     * @return List of results or null if API is disabled
+     */
+    public List<ItemResult> itemLookup(LookupOptions options) {
+        if (isEnabled()) {
+            return ItemAPI.performLookup(options);
+        }
+        return null;
+    }
+
+    /**
+     * Performs a typed lookup on player inventory transactions.
+     *
+     * @param options
+     *            Lookup options
+     * @return List of results or null if API is disabled
+     */
+    public List<InventoryResult> inventoryLookup(LookupOptions options) {
+        if (isEnabled()) {
+            return InventoryAPI.performLookup(options);
+        }
+        return null;
     }
 
     /**
@@ -131,6 +277,140 @@ public class CoreProtectAPI extends Queue {
     }
 
     /**
+     * Performs a typed lookup on session data.
+     *
+     * @param options
+     *            Lookup options
+     * @return List of results or null if API is disabled
+     */
+    public List<SessionResult> sessionLookup(LookupOptions options) {
+        if (isEnabled()) {
+            return SessionLookup.performLookup(options);
+        }
+        return null;
+    }
+
+    /**
+     * Performs a username history lookup for the specified user.
+     *
+     * @param user
+     *            The user or UUID to look up, or #global/null for all users
+     * @param time
+     *            Time constraint in seconds
+     * @return List of results or null if API is disabled
+     */
+    public List<UsernameResult> usernameLookup(String user, int time) {
+        if (isEnabled()) {
+            return UsernameAPI.performLookup(user, time);
+        }
+        return null;
+    }
+
+    /**
+     * Performs a username history lookup with shared lookup options.
+     *
+     * @param options
+     *            Lookup options. User, time, and limit are applied; location and radius are ignored.
+     * @return List of results or null if API is disabled
+     */
+    public List<UsernameResult> usernameLookup(LookupOptions options) {
+        if (isEnabled()) {
+            return UsernameAPI.performLookup(options);
+        }
+        return null;
+    }
+
+    /**
+     * Performs a chat message lookup for the specified user.
+     *
+     * @param user
+     *            The user to look up, or #global/null for all users
+     * @param time
+     *            Time constraint in seconds
+     * @return List of results or null if API is disabled
+     */
+    public List<MessageResult> chatLookup(String user, int time) {
+        if (isEnabled()) {
+            return MessageAPI.performChatLookup(user, time);
+        }
+        return null;
+    }
+
+    /**
+     * Performs a chat message lookup with shared lookup options.
+     *
+     * @param options
+     *            Lookup options
+     * @return List of results or null if API is disabled
+     */
+    public List<MessageResult> chatLookup(LookupOptions options) {
+        if (isEnabled()) {
+            return MessageAPI.performChatLookup(options);
+        }
+        return null;
+    }
+
+    /**
+     * Performs a command lookup for the specified user.
+     *
+     * @param user
+     *            The user to look up, or #global/null for all users
+     * @param time
+     *            Time constraint in seconds
+     * @return List of results or null if API is disabled
+     */
+    public List<MessageResult> commandLookup(String user, int time) {
+        if (isEnabled()) {
+            return MessageAPI.performCommandLookup(user, time);
+        }
+        return null;
+    }
+
+    /**
+     * Performs a command lookup with shared lookup options.
+     *
+     * @param options
+     *            Lookup options
+     * @return List of results or null if API is disabled
+     */
+    public List<MessageResult> commandLookup(LookupOptions options) {
+        if (isEnabled()) {
+            return MessageAPI.performCommandLookup(options);
+        }
+        return null;
+    }
+
+    /**
+     * Performs a sign text lookup at the specified location.
+     *
+     * @param location
+     *            The location to look up
+     * @param time
+     *            Time constraint in seconds
+     * @return List of results or null if API is disabled
+     */
+    public List<SignResult> signLookup(Location location, int time) {
+        if (isEnabled()) {
+            return SignAPI.performLookup(location, time);
+        }
+        return null;
+    }
+
+    /**
+     * Performs a sign text lookup with shared lookup options.
+     *
+     * @param options
+     *            Lookup options
+     * @return List of results or null if API is disabled
+     */
+    public List<SignResult> signLookup(LookupOptions options) {
+        if (isEnabled()) {
+            return SignAPI.performLookup(options);
+        }
+        return null;
+    }
+
+    /**
      * Determines if a user has placed a block at the specified location.
      * 
      * @param user
@@ -144,22 +424,7 @@ public class CoreProtectAPI extends Queue {
      * @return True if the user has placed the block within the specified time frame
      */
     public boolean hasPlaced(String user, Block block, int time, int offset) {
-        if (!isEnabled()) {
-            return false;
-        }
-
-        long timestamp = getCurrentTimeMillis();
-        long offsetTime = timestamp - offset * 1000L;
-        List<String[]> check = blockLookup(block, time);
-
-        for (String[] value : check) {
-            ParseResult result = parseResult(value);
-            if (user.equalsIgnoreCase(result.getPlayer()) && result.getActionId() == 1 && result.getTimestamp() <= offsetTime) {
-                return true;
-            }
-        }
-
-        return false;
+        return hasBlockAction(user, block, time, offset, LookupActions.BLOCK_PLACE);
     }
 
     /**
@@ -176,17 +441,24 @@ public class CoreProtectAPI extends Queue {
      * @return True if the user has removed the block within the specified time frame
      */
     public boolean hasRemoved(String user, Block block, int time, int offset) {
-        if (!isEnabled()) {
+        return hasBlockAction(user, block, time, offset, LookupActions.BLOCK_BREAK);
+    }
+
+    private boolean hasBlockAction(String user, Block block, int time, int offset, int action) {
+        if (!isEnabled() || user == null || user.isBlank() || block == null) {
             return false;
         }
 
         long timestamp = getCurrentTimeMillis();
         long offsetTime = timestamp - offset * 1000L;
         List<String[]> check = blockLookup(block, time);
+        if (check == null) {
+            return false;
+        }
 
         for (String[] value : check) {
             ParseResult result = parseResult(value);
-            if (user.equalsIgnoreCase(result.getPlayer()) && result.getActionId() == 0 && result.getTimestamp() <= offsetTime) {
+            if (user.equalsIgnoreCase(result.getPlayer()) && result.getActionId() == action && result.getTimestamp() <= offsetTime) {
                 return true;
             }
         }
@@ -209,7 +481,7 @@ public class CoreProtectAPI extends Queue {
      * @return True if the API is enabled
      */
     public boolean isEnabled() {
-        return Config.getGlobal().API_ENABLED;
+        return Config.getGlobal().API_ENABLED && (this.plugin == null || this.plugin.isEnabled());
     }
 
     /**
@@ -222,17 +494,16 @@ public class CoreProtectAPI extends Queue {
      * @return True if the message was logged
      */
     public boolean logChat(Player player, String message) {
-        if (!isEnabledForPlayer(player) || !Config.getConfig(player.getWorld()).PLAYER_MESSAGES) {
+        if (!isEnabledForPlayer(player) || message == null || message.isBlank() || message.startsWith("/")) {
             return false;
         }
 
-        if (message == null || message.isEmpty() || message.startsWith("/")) {
+        String actor = player.getName();
+        if (actor == null || actor.isBlank() || ConfigHandler.isBlacklisted(actor) || Consumer.isPersistenceHalted()) {
             return false;
         }
 
-        long timestamp = System.currentTimeMillis() / 1000L;
-        Queue.queuePlayerChat(player, message, timestamp);
-        return true;
+        return Queue.queuePlayerChat(player, message, System.currentTimeMillis() / 1000L, false);
     }
 
     /**
@@ -245,17 +516,29 @@ public class CoreProtectAPI extends Queue {
      * @return True if the command was logged
      */
     public boolean logCommand(Player player, String command) {
-        if (!isEnabledForPlayer(player) || !Config.getConfig(player.getWorld()).PLAYER_COMMANDS) {
+        if (!isEnabledForPlayer(player) || command == null) {
             return false;
         }
 
-        if (command == null || command.isEmpty() || !command.startsWith("/")) {
+        String content = command.trim();
+        if (!content.startsWith("/")) {
             return false;
         }
 
-        long timestamp = System.currentTimeMillis() / 1000L;
-        Queue.queuePlayerCommand(player, command, timestamp);
-        return true;
+        String actor = player.getName();
+        if (actor == null || actor.isBlank() || ConfigHandler.isCommandBlacklisted(actor, content) || Consumer.isPersistenceHalted()) {
+            return false;
+        }
+
+        Location location = player.getLocation();
+        World world = location == null ? null : location.getWorld();
+        if (world == null) {
+            return false;
+        }
+
+        Config config = Config.getConfig(world);
+        return config != null && config.PLAYER_COMMANDS
+                && queuePlayerCommand(player, content, System.currentTimeMillis() / 1000L, location);
     }
 
     /**
@@ -272,7 +555,8 @@ public class CoreProtectAPI extends Queue {
             return false;
         }
 
-        Queue.queuePlayerInteraction(user, location.getBlock().getState(), location.getBlock().getType());
+        Block block = location.getBlock();
+        Queue.queuePlayerInteraction(user, block.getLocation(), block.getType(), block.getBlockData().getAsString());
         return true;
     }
 
@@ -286,11 +570,84 @@ public class CoreProtectAPI extends Queue {
      * @return True if the transaction was logged
      */
     public boolean logContainerTransaction(String user, Location location) {
-        if (!isEnabled()) {
+        if (!isEnabled() || !isValidUserAndLocation(user, location)) {
             return false;
         }
 
         return InventoryChangeListener.inventoryTransaction(user, location, null);
+    }
+
+    /**
+     * Logs a container item transaction by a user at a location.
+     *
+     * @param user
+     *            The username
+     * @param location
+     *            The container location
+     * @param item
+     *            The item moved
+     * @param action
+     *            The container action ("add" or "remove")
+     * @return True if the transaction was logged
+     */
+    public boolean logContainerTransaction(String user, Location location, ItemStack item, String action) {
+        if (!isEnabled() || !isValidUserAndLocation(user, location) || !isValidTransactionItem(item) || Consumer.isPersistenceHalted()) {
+            return false;
+        }
+
+        Material itemType = item.getType();
+        if (ConfigHandler.isBlacklisted(user) || ConfigHandler.isFilterBlacklisted(user, getMaterialKey(itemType))) {
+            return false;
+        }
+
+        Location clonedLocation = location.clone();
+        Location capturedLocation = clonedLocation != null ? clonedLocation : location;
+        ItemStack clonedItem = item.clone();
+        ItemStack capturedItem = clonedItem != null ? clonedItem : item;
+        int parsedAction = parseContainerAction(action);
+        World world = capturedLocation.getWorld();
+        if (ConfigHandler.isFolia && PaperAdapter.ADAPTER != null
+                && !PaperAdapter.ADAPTER.isOwnedByCurrentRegion(world, capturedLocation.getBlockX() >> 4, capturedLocation.getBlockZ() >> 4)) {
+            CoreProtect plugin = CoreProtect.getInstance();
+            if (plugin == null || !plugin.isEnabled()) {
+                return false;
+            }
+            Scheduler.runTask(plugin, () -> {
+                if (isEnabled() && !Consumer.isPersistenceHalted()) {
+                    queueContainerItemTransaction(user, capturedLocation, capturedItem, parsedAction);
+                }
+            }, capturedLocation);
+            return true;
+        }
+
+        return queueContainerItemTransaction(user, capturedLocation, capturedItem, parsedAction);
+    }
+
+    /**
+     * Logs a world item transaction by a user at a location.
+     *
+     * @param user
+     *            The username
+     * @param location
+     *            The transaction location
+     * @param item
+     *            The item involved
+     * @param action
+     *            The item transaction action name
+     * @return True if the transaction was logged
+     */
+    public boolean logItemTransaction(String user, Location location, ItemStack item, String action) {
+        if (!isEnabled() || !isValidUserAndLocation(user, location) || !isValidTransactionItem(item) || Consumer.isPersistenceHalted()) {
+            return false;
+        }
+
+        Material itemType = item.getType();
+        if (ConfigHandler.isBlacklisted(user) || ConfigHandler.isFilterBlacklisted(user, getMaterialKey(itemType))) {
+            return false;
+        }
+
+        int parsedAction = ItemTransactionActions.parseAction(action);
+        return Queue.queueSpecifiedItemTransaction(user, location, item, parsedAction);
     }
 
     /**
@@ -303,7 +660,7 @@ public class CoreProtectAPI extends Queue {
      * @return True if the placement was logged
      */
     public boolean logPlacement(String user, BlockState blockState) {
-        if (!isEnabled() || blockState == null || user == null || user.isEmpty()) {
+        if (!isEnabled() || !isValidUserAndBlockState(user, blockState)) {
             return false;
         }
 
@@ -325,20 +682,29 @@ public class CoreProtectAPI extends Queue {
      * @return True if the placement was logged
      */
     public boolean logPlacement(String user, Location location, Material type, BlockData blockData) {
-        if (!isEnabled() || !isValidUserAndLocation(user, location)) {
+        if (type == null || !isEnabled() || !isValidUserAndLocation(user, location)) {
             return false;
         }
 
-        Block block = location.getBlock();
-        BlockState blockState = block.getState();
-        String blockDataString = null;
-
-        if (blockData != null) {
-            blockDataString = blockData.getAsString();
-        }
-
-        Queue.queueBlockPlace(user, blockState, block.getType(), null, type, -1, 0, blockDataString);
+        BlockState blockState = location.getBlock().getState();
+        String blockDataString = blockData == null ? null : blockData.getAsString();
+        Queue.queueBlockPlace(user, blockState, type, null, type, -1, 0, blockDataString);
         return true;
+    }
+
+    /**
+     * Logs a block placement by a user with specific block data.
+     *
+     * @param user
+     *            The username
+     * @param location
+     *            The location
+     * @param blockData
+     *            The block data
+     * @return True if the placement was logged
+     */
+    public boolean logPlacement(String user, Location location, BlockData blockData) {
+        return blockData != null && logPlacement(user, location, blockData.getMaterial(), blockData);
     }
 
     /**
@@ -357,11 +723,11 @@ public class CoreProtectAPI extends Queue {
      */
     @Deprecated
     public boolean logPlacement(String user, Location location, Material type, byte data) {
-        if (!isEnabled() || !isValidUserAndLocation(user, location)) {
+        if (type == null || !isEnabled() || !isValidUserAndLocation(user, location)) {
             return false;
         }
 
-        Queue.queueBlockPlace(user, location.getBlock().getState(), location.getBlock().getType(), null, type, data, 1, null);
+        Queue.queueBlockPlace(user, location.getBlock().getState(), type, null, type, data, 1, null);
         return true;
     }
 
@@ -375,7 +741,7 @@ public class CoreProtectAPI extends Queue {
      * @return True if the removal was logged
      */
     public boolean logRemoval(String user, BlockState blockState) {
-        if (!isEnabled() || blockState == null || user == null || user.isEmpty()) {
+        if (!isEnabled() || !isValidUserAndBlockState(user, blockState)) {
             return false;
         }
 
@@ -397,19 +763,32 @@ public class CoreProtectAPI extends Queue {
      * @return True if the removal was logged
      */
     public boolean logRemoval(String user, Location location, Material type, BlockData blockData) {
-        if (!isEnabled() || !isValidUserAndLocation(user, location)) {
+        if (type == null || !isEnabled() || !isValidUserAndLocation(user, location)) {
             return false;
         }
 
-        String blockDataString = null;
-        if (blockData != null) {
-            blockDataString = blockData.getAsString();
-        }
-
+        String blockDataString = blockData == null ? null : blockData.getAsString();
         Block block = location.getBlock();
-        Database.containerBreakCheck(user, block.getType(), block, null, location);
-        Queue.queueBlockBreak(user, location.getBlock().getState(), type, blockDataString, 0);
+        if (block.getType() == type) {
+            Database.containerBreakCheck(user, type, block, null, location);
+        }
+        Queue.queueBlockBreak(user, block.getState(), type, blockDataString, 0);
         return true;
+    }
+
+    /**
+     * Logs a block removal by a user with specific block data.
+     *
+     * @param user
+     *            The username
+     * @param location
+     *            The location
+     * @param blockData
+     *            The block data
+     * @return True if the removal was logged
+     */
+    public boolean logRemoval(String user, Location location, BlockData blockData) {
+        return blockData != null && logRemoval(user, location, blockData.getMaterial(), blockData);
     }
 
     /**
@@ -428,7 +807,7 @@ public class CoreProtectAPI extends Queue {
      */
     @Deprecated
     public boolean logRemoval(String user, Location location, Material type, byte data) {
-        if (!isEnabled() || !isValidUserAndLocation(user, location)) {
+        if (type == null || !type.isBlock() || !isEnabled() || !isValidUserAndLocation(user, location)) {
             return false;
         }
 
@@ -574,8 +953,27 @@ public class CoreProtectAPI extends Queue {
      *            Time in seconds for the purge operation
      */
     public void performPurge(int time) {
+        if (time <= 0 || !isEnabled()) {
+            return;
+        }
         Server server = Bukkit.getServer();
-        server.dispatchCommand(server.getConsoleSender(), "co purge t:" + time + "s");
+        if (server == null) {
+            return;
+        }
+        Runnable purge = () -> {
+            if (isEnabled()) {
+                server.dispatchCommand(server.getConsoleSender(), "co purge t:" + time + "s");
+            }
+        };
+        if (!ConfigHandler.isFolia && server.isPrimaryThread()) {
+            purge.run();
+        }
+        else {
+            CoreProtect plugin = CoreProtect.getInstance();
+            if (plugin != null) {
+                Scheduler.runTask(plugin, purge);
+            }
+        }
     }
 
     /**
@@ -722,19 +1120,25 @@ public class CoreProtectAPI extends Queue {
      * @return List of results or null if the parameters are invalid
      */
     private List<String[]> processData(int time, int radius, Location location, Map<Object, Boolean> restrictBlocksMap, Map<Object, Boolean> excludeBlocks, List<String> restrictUsers, List<String> excludeUsers, List<Integer> actionList, int action, int lookup, int offset, int rowCount, boolean useLimit) {
+        boolean restrictWorld = location != null;
+        if ((restrictWorld && !location.isWorldLoaded()) || (!restrictWorld && radius > 0)) {
+            return null;
+        }
         List<String[]> result = new ArrayList<>();
         List<String> uuids = new ArrayList<>();
 
-        if (restrictUsers == null) {
-            restrictUsers = new ArrayList<>();
-        }
-
-        if (excludeUsers == null) {
-            excludeUsers = new ArrayList<>();
-        }
-
-        if (actionList == null) {
-            actionList = new ArrayList<>();
+        restrictUsers = restrictUsers == null ? new ArrayList<>() : new ArrayList<>(restrictUsers);
+        restrictUsers.removeIf(Objects::isNull);
+        restrictUsers.replaceAll(user -> "#global".equalsIgnoreCase(user) ? "#global" : user);
+        excludeUsers = excludeUsers == null ? new ArrayList<>() : new ArrayList<>(excludeUsers);
+        excludeUsers.removeIf(Objects::isNull);
+        boolean explicitActions = actionList != null && !actionList.isEmpty();
+        actionList = actionList == null ? new ArrayList<>() : new ArrayList<>(actionList);
+        if (explicitActions) {
+            actionList.removeIf(actionListItem -> !isSupportedLegacyAction(actionListItem, lookup));
+            if (actionList.isEmpty()) {
+                return result;
+            }
         }
 
         List<Object> restrictBlocks = new ArrayList<>(restrictBlocksMap.keySet());
@@ -744,23 +1148,21 @@ public class CoreProtectAPI extends Queue {
 
             for (Object argBlock : restrictBlocks) {
                 if (argBlock instanceof Material && !addedMaterial) {
-                    actionList.add(0);
-                    actionList.add(1);
+                    actionList.add(LookupActions.BLOCK_BREAK);
+                    actionList.add(LookupActions.BLOCK_PLACE);
                     addedMaterial = true;
                 }
                 else if (argBlock instanceof EntityType && !addedEntity) {
-                    actionList.add(3);
+                    actionList.add(LookupActions.ENTITY_KILL);
                     addedEntity = true;
                 }
             }
         }
 
         if (actionList.isEmpty()) {
-            actionList.add(0);
-            actionList.add(1);
+            actionList.add(LookupActions.BLOCK_BREAK);
+            actionList.add(LookupActions.BLOCK_PLACE);
         }
-
-        actionList.removeIf(actionListItem -> actionListItem > 3);
 
         if (restrictUsers.isEmpty()) {
             restrictUsers.add("#global");
@@ -770,45 +1172,38 @@ public class CoreProtectAPI extends Queue {
         long startTime = timestamp - time;
         long endTime = 0;
 
-        if (radius < 1) {
-            radius = -1;
-        }
-
-        if (restrictUsers.contains("#global") && radius == -1) {
+        if (radius < 1 && restrictUsers.contains("#global")) {
             return null;
         }
 
-        if (radius > -1 && location == null) {
-            return null;
+        if (lookup != 1 && Bukkit.isPrimaryThread()) {
+            Chat.console(Phrase.build(Phrase.PRIMARY_THREAD_ERROR));
+            return result;
         }
 
-        try (Connection connection = Database.getConnection(false, 1000)) {
-            if (connection != null) {
-                Statement statement = connection.createStatement();
-                boolean restrictWorld = false;
+        Integer[] argRadius = null;
+        if (radius > 0) {
+            int x = location.getBlockX();
+            int z = location.getBlockZ();
+            int xMin = Util.clampCoordinate((long) x - radius);
+            int xMax = Util.clampCoordinate((long) x + radius);
+            int zMin = Util.clampCoordinate((long) z - radius);
+            int zMax = Util.clampCoordinate((long) z + radius);
+            argRadius = new Integer[] { radius, xMin, xMax, null, null, zMin, zMax, 0 };
+        }
 
-                if (radius > 0) {
-                    restrictWorld = true;
-                }
+        if (lookup == 1 && CoreProtectRuntime.isReadGated() && !CoreProtectRuntime.active().canAcquireUnscopedRead()) {
+            return result;
+        }
 
-                if (location == null) {
-                    restrictWorld = false;
-                }
-
-                Integer[] argRadius = null;
-                if (location != null && radius > 0) {
-                    int xMin = location.getBlockX() - radius;
-                    int xMax = location.getBlockX() + radius;
-                    int zMin = location.getBlockZ() - radius;
-                    int zMax = location.getBlockZ() + radius;
-                    argRadius = new Integer[] { radius, xMin, xMax, null, null, zMin, zMax, 0 };
-                }
-
+        try (Connection connection = lookup == 1
+                ? CoreProtectRuntime.acquirePostOpenReadConnection(Database.getConnection(false, 1000))
+                : Database.getConnection(false, 1000)) {
+            if (connection == null) {
+                return result;
+            }
+            try (Statement statement = connection.createStatement()) {
                 if (lookup == 1) {
-                    if (location != null) {
-                        restrictWorld = true;
-                    }
-
                     if (useLimit) {
                         result = Lookup.performPartialLookup(statement, null, uuids, restrictUsers, restrictBlocks, excludeBlocks, excludeUsers, actionList, location, argRadius, null, startTime, endTime, offset, rowCount, restrictWorld, true);
                     }
@@ -817,20 +1212,24 @@ public class CoreProtectAPI extends Queue {
                     }
                 }
                 else {
-                    if (!Bukkit.isPrimaryThread()) {
-                        boolean verbose = false;
-                        result = Rollback.performRollbackRestore(statement, null, uuids, restrictUsers, null, restrictBlocks, excludeBlocks, excludeUsers, actionList, location, argRadius, startTime, endTime, restrictWorld, false, verbose, action, 0);
+                    String rollbackKey = "#api-" + API_ROLLBACK_SEQUENCE.incrementAndGet();
+                    if (Consumer.claimRollback(rollbackKey) == Consumer.OperationStartResult.STARTED) {
+                        try {
+                            boolean verbose = false;
+                            result = Rollback.performRollbackRestore(statement, null, uuids, restrictUsers, null, restrictBlocks, excludeBlocks, excludeUsers, actionList, location, argRadius, startTime, endTime, restrictWorld, false, verbose, action, 0);
+                        }
+                        finally {
+                            Consumer.releaseRollback(rollbackKey);
+                        }
                     }
-                    else {
-                        Chat.console(Phrase.build(Phrase.PRIMARY_THREAD_ERROR));
+                    else { // only print exception on development branch
+                        ErrorReporter.report(new IllegalStateException("API rollback skipped: another database operation is active or persistence is halted"), ConfigHandler.EDITION_BRANCH.contains("-dev"));
                     }
                 }
-
-                statement.close();
             }
         }
         catch (Exception e) {
-            e.printStackTrace();
+            ErrorReporter.report(e);
         }
 
         return result;
@@ -901,7 +1300,63 @@ public class CoreProtectAPI extends Queue {
      *            The location to check
      * @return True if the user and location are valid
      */
-    private boolean isValidUserAndLocation(String user, Location location) {
-        return user != null && location != null && !user.isEmpty();
+    private static boolean isValidUserAndLocation(String user, Location location) {
+        if (user == null || user.isBlank() || location == null) {
+            return false;
+        }
+        try {
+            return location.getWorld() != null;
+        }
+        catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isValidTransactionItem(ItemStack item) {
+        if (item == null || item.getAmount() <= 0) {
+            return false;
+        }
+        Material itemType = item.getType();
+        return itemType != null && !BlockUtils.isAir(itemType);
+    }
+
+    private static String getMaterialKey(Material material) {
+        return material.getKey() == null ? material.name() : material.getKey().toString();
+    }
+
+    private static int parseContainerAction(String action) {
+        if (action == null) {
+            return ItemTransactionActions.REMOVE;
+        }
+        String normalized = action.trim().toLowerCase(Locale.ROOT);
+        return ("add".equals(normalized) || "container_add".equals(normalized))
+                ? ItemTransactionActions.ADD
+                : ItemTransactionActions.REMOVE;
+    }
+
+    private static boolean queueContainerItemTransaction(String user, Location location, ItemStack item, int action) {
+        Block block = location.getBlock();
+        Material containerType = block != null && block.getType() != null ? block.getType() : Material.CHEST;
+        if (ConfigHandler.isBlacklisted(user) || ConfigHandler.isFilterBlacklisted(user, getMaterialKey(containerType))) {
+            return false;
+        }
+        ItemStack[] empty = new ItemStack[0];
+        ItemStack[] items = new ItemStack[] { item };
+        InventoryChangeListener.flushCapturedContainerTransactions(location);
+        return action == ItemTransactionActions.ADD
+                ? tryQueueSpecifiedContainerTransaction(user, location, containerType, null, empty, items)
+                : tryQueueSpecifiedContainerTransaction(user, location, containerType, null, items, empty);
+    }
+
+    private static boolean isValidUserAndBlockState(String user, BlockState blockState) {
+        if (user == null || user.isBlank() || blockState == null) {
+            return false;
+        }
+        try {
+            return blockState.getWorld() != null;
+        }
+        catch (IllegalArgumentException | IllegalStateException ignored) {
+            return false;
+        }
     }
 }

@@ -4,14 +4,17 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 
 import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
 
 import net.coreprotect.config.ConfigHandler;
 import net.coreprotect.database.statement.UserStatement;
+import net.coreprotect.model.action.LookupActions;
 import net.coreprotect.thread.CacheHandler;
 import net.coreprotect.utility.MaterialUtils;
 import net.coreprotect.utility.WorldUtils;
+import net.coreprotect.utility.ErrorReporter;
 
 public class BlockLookup {
 
@@ -26,29 +29,27 @@ public class BlockLookup {
             int x = block.getX();
             int y = block.getY();
             int z = block.getZ();
-            int time = (int) (System.currentTimeMillis() / 1000L);
+            long cacheTimeMillis = System.currentTimeMillis();
             int worldId = WorldUtils.getWorldId(block.getWorld().getName());
-            String query = "SELECT user,type FROM " + ConfigHandler.prefix + "block " + WorldUtils.getWidIndex("block") + "WHERE wid = '" + worldId + "' AND x = '" + x + "' AND z = '" + z + "' AND y = '" + y + "' AND rolled_back IN(0,2) AND action='1' ORDER BY rowid DESC LIMIT 0, 1";
+            String table = DuckDBLookupQuery.spatialTable(statement.getConnection(), "block", worldId, x, x, z, z, "spatial_rows");
+            String index = ConfigHandler.databaseType.isDuckDB() ? "" : WorldUtils.getWidIndex("block");
+            String query = "SELECT " + ConfigHandler.databaseType.getUserColumn() + ",type FROM " + table + " " + index + "WHERE " + LocationQuery.predicate("wid", " = " + worldId) + " AND " + LocationQuery.predicate("x", " = " + x) + " AND " + LocationQuery.predicate("z", " = " + z) + " AND y = " + y + " AND rolled_back IN(0,2) AND action=" + LookupActions.BLOCK_PLACE + " ORDER BY " + ConfigHandler.getDescendingEventOrder() + " LIMIT 1 OFFSET 0";
 
-            ResultSet results = statement.executeQuery(query);
-            while (results.next()) {
-                int resultUserId = results.getInt("user");
-                int resultType = results.getInt("type");
+            try (ResultSet results = statement.executeQuery(query)) {
+                while (results.next()) {
+                    int resultUserId = results.getInt("user");
+                    int resultType = results.getInt("type");
 
-                if (ConfigHandler.playerIdCacheReversed.get(resultUserId) == null) {
-                    UserStatement.loadName(statement.getConnection(), resultUserId);
-                }
-
-                result = ConfigHandler.playerIdCacheReversed.get(resultUserId);
-                if (result.length() > 0) {
-                    Material resultMaterial = MaterialUtils.getType(resultType);
-                    CacheHandler.lookupCache.put("" + x + "." + y + "." + z + "." + worldId + "", new Object[] { time, result, resultMaterial });
+                    result = UserStatement.getName(statement.getConnection(), resultUserId);
+                    if (result.length() > 0) {
+                        Material resultMaterial = MaterialUtils.getType(resultType);
+                        CacheHandler.lookupCache.put("" + x + "." + y + "." + z + "." + worldId + "", new Object[] { cacheTimeMillis, result, resultMaterial });
+                    }
                 }
             }
-            results.close();
         }
         catch (Exception e) {
-            e.printStackTrace();
+            Database.reportDatabaseFailure(e);
         }
 
         return result;
@@ -70,20 +71,26 @@ public class BlockLookup {
                 return result;
             }
 
+            World world = block.getWorld();
+            String worldName = world == null ? null : world.getName();
+            Integer worldId = worldName == null ? null : ConfigHandler.worlds.get(worldName);
+            if (worldId == null) {
+                return result;
+            }
+
             int x = block.getX();
             int y = block.getY();
             int z = block.getZ();
-            int worldId = WorldUtils.getWorldId(block.getWorld().getName());
 
             String cords = "" + x + "." + y + "." + z + "." + worldId + "";
             Object[] data = CacheHandler.lookupCache.get(cords);
 
-            if (data != null) {
+            if (data != null && data[1] instanceof String) {
                 result = (String) data[1];
             }
         }
         catch (Exception e) {
-            e.printStackTrace();
+            ErrorReporter.report(e);
         }
 
         return result;
@@ -111,7 +118,7 @@ public class BlockLookup {
             }
         }
         catch (Exception e) {
-            e.printStackTrace();
+            ErrorReporter.report(e);
         }
 
         return result;
